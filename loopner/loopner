@@ -1,0 +1,175 @@
+#!/bin/bash
+
+# loopner – run the command a specified number of times
+# with support for delays, error handling and statistics
+# valid call names: loopner, lpn
+
+set -o pipefail  # store return code in pipelines
+
+# ==== Help function ====
+usage() {
+    cat <<EOF
+Usage: $(basename "$0") [OPTIONS] [--] <command> [args...]
+
+OPTIONS:
+    -n, --count N       Number of repetitions (positive integer, default 1)
+    -d, --delay SEC     Delay in seconds between starts (default 0)
+    -k, --keep-going    Continue execution on error (otherwise stop)
+    -q, --quiet         Minimum output (only errors and command result)
+    -v, --verbose       Detailed output (time, return code, messages)
+    -h, --help          Show help
+
+    --                  Separator: everything after it is considered a command
+                        (allows you to pass options to the command itself)
+
+EXAMPLES:
+    $0 -n 5 ls -la                      # run ls -la 5 times
+    $0 -n 3 -d 1 -- ping -c 1 8.8.8.8   # 3 times, delay 1 second
+    $0 -k -n 2 false                    # will try 2 times, won't stop
+    $0 -- grep "foo" file.txt           # the command starts with grep
+
+EOF
+    exit 0
+}
+
+# ==== Initialization ====
+COUNT=1
+DELAY=0
+KEEP_GOING=0
+QUIET=0
+VERBOSE=0
+COMMAND=()
+
+# ==== Parsing arguments ====
+OPTS=$(getopt -o n:d:kqvh --long count:,delay:,keep-going,quiet,verbose,help -n "$0" -- "$@")
+if [ $? -ne 0 ]; then
+    usage
+fi
+
+eval set -- "$OPTS"
+
+while true; do
+    case "$1" in
+        -n|--count)
+            COUNT="$2"
+            shift 2
+            ;;
+        -d|--delay)
+            DELAY="$2"
+            shift 2
+            ;;
+        -k|--keep-going)
+            KEEP_GOING=1
+            shift
+            ;;
+        -q|--quiet)
+            QUIET=1
+            shift
+            ;;
+        -v|--verbose)
+            VERBOSE=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            ;;
+        --)
+            shift
+            break
+            ;;
+        *)
+            echo "Internal error during option parsing"
+            exit 1
+            ;;
+    esac
+done
+
+# The remaining arguments are the command and its arguments
+COMMAND=("$@")
+if [ ${#COMMAND[@]} -eq 0 ]; then
+    echo "Error: No command specified."
+    usage
+fi
+
+# Checking that the number of repetitions is a positive integer
+if ! [[ "$COUNT" =~ ^[1-9][0-9]*$ ]]; then
+    echo "Error: Count must be a positive integer (got '$COUNT')"
+    exit 1
+fi
+
+# Latency check (positive number, can be floating point)
+if ! [[ "$DELAY" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+    echo "Error: Delay must be a non-negative number (got '$DELAY')"
+    exit 1
+fi
+
+# Checking command existence (name only, not path)
+CMD_NAME="${COMMAND[0]}"
+if ! command -v "$CMD_NAME" &>/dev/null; then
+    echo "Error: Command '$CMD_NAME' not found in PATH"
+    exit 127
+fi
+
+# ==== Signal Processing ====
+trap 'echo -e "\n[loopner] Interrupted by user"; exit 130' INT
+trap 'echo "[loopner] Terminated"; exit 143' TERM
+
+# ==== Statistics ====
+SUCCESS_COUNT=0
+FAIL_COUNT=0
+START_TIME=$(date +%s%N)
+
+# ==== Main loop ====
+for ((i=1; i<=COUNT; i++)); do
+    if [ $VERBOSE -eq 1 ]; then
+        echo "[$i/$COUNT] Running: ${COMMAND[*]}"
+    elif [ $QUIET -eq 0 ]; then
+        echo "--- [$i/$COUNT] ---"
+    fi
+
+    # Measuring command execution time
+    CMD_START=$(date +%s%N)
+    "${COMMAND[@]}"
+    EXIT_CODE=$?
+    CMD_END=$(date +%s%N)
+    CMD_TIME=$(( (CMD_END - CMD_START) / 1000000 ))  # in milliseconds
+
+    if [ $EXIT_CODE -eq 0 ]; then
+        ((SUCCESS_COUNT++))
+        [ $VERBOSE -eq 1 ] && echo "  -> OK (exit 0, ${CMD_TIME}ms)"
+    else
+        ((FAIL_COUNT++))
+        [ $QUIET -eq 0 ] && echo "  -> FAILED with exit code $EXIT_CODE (${CMD_TIME}ms)"
+        if [ $KEEP_GOING -eq 0 ]; then
+            echo "[loopner] Stopping due to error (use -k to keep going)"
+            break
+        fi
+    fi
+
+    # Delay if not last run and delay > 0
+    if [ $i -lt $COUNT ] && [ $(echo "$DELAY > 0" | bc) -eq 1 ]; then
+        [ $VERBOSE -eq 1 ] && echo "  Sleeping ${DELAY}s..."
+        sleep "$DELAY"
+    fi
+done
+
+# ==== Summary statistics ====
+END_TIME=$(date +%s%N)
+TOTAL_TIME_MS=$(( (END_TIME - START_TIME) / 1000000 ))
+TOTAL_TIME_SEC=$(echo "scale=2; $TOTAL_TIME_MS / 1000" | bc)
+
+if [ $QUIET -eq 0 ]; then
+    echo "========================================"
+    echo "Summary:"
+    echo "  Total runs:   $((SUCCESS_COUNT + FAIL_COUNT))"
+    echo "  Successful:   $SUCCESS_COUNT"
+    echo "  Failed:       $FAIL_COUNT"
+    echo "  Total time:   ${TOTAL_TIME_SEC} sec"
+fi
+
+# Exit code: 0 if all runs are successful, otherwise the number of failures (but not more than 255)
+if [ $FAIL_COUNT -gt 0 ]; then
+    exit $(( FAIL_COUNT > 255 ? 255 : FAIL_COUNT ))
+else
+    exit 0
+fi
